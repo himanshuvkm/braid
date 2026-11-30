@@ -67,6 +67,8 @@ export interface SyncClientConfig {
   autoConnect?: boolean;
   reconnectIntervalMs?: number;
   maxReconnectIntervalMs?: number;
+  heartbeatIntervalMs?: number;
+  heartbeatTimeoutMs?: number;
   /** Custom WebSocket constructor (e.g. `ws` for Node.js / testing environments) */
   WebSocketClass?: WebSocketConstructor;
   causalBufferOptions?: CausalBufferOptions;
@@ -320,12 +322,16 @@ export class SyncClient {
   private causalBuffer: CausalBuffer;
   private peers: Map<string, PeerInfo> = new Map();
   private reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
+  private heartbeatTimeout: ReturnType<typeof setTimeout> | null = null;
   private currentReconnectDelay: number;
   private intentionallyClosed = false;
   private hasJoinedRoom = false;
   private joinedPromise: Promise<void> | null = null;
   private resolveJoined: (() => void) | null = null;
   private currentToken: string | undefined;
+  private hasAttemptedInitialToken = false;
+  private refreshedOnAuthError = false;
 
   constructor(config: SyncClientConfig) {
     this.clientId = `client-${Math.random().toString(36).substring(2, 9)}`;
@@ -336,6 +342,8 @@ export class SyncClient {
       autoConnect: false,
       reconnectIntervalMs: 1000,
       maxReconnectIntervalMs: 16000,
+      heartbeatIntervalMs: 25000,
+      heartbeatTimeoutMs: 10000,
       ...config,
     };
     this.currentReconnectDelay = this.config.reconnectIntervalMs;
@@ -448,6 +456,7 @@ export class SyncClient {
     }
 
     // Terminate any stale socket before opening a new one to prevent overlapping connections
+    this.stopHeartbeat();
     if (this.socket) {
       try {
         const stale = this.socket;
@@ -465,7 +474,9 @@ export class SyncClient {
 
     try {
       let targetUrl = this.config.serverUrl;
-      const effectiveToken = this.currentToken || this.config.token;
+      const fallbackToken = this.config.getToken && this.hasAttemptedInitialToken ? undefined : this.config.token;
+      const effectiveToken = this.currentToken || fallbackToken;
+      this.hasAttemptedInitialToken = true;
       if (effectiveToken && !targetUrl.includes('token=')) {
         const separator = targetUrl.includes('?') ? '&' : '?';
         targetUrl = `${targetUrl}${separator}token=${encodeURIComponent(effectiveToken)}`;
@@ -488,6 +499,7 @@ export class SyncClient {
 
       ws.onmessage = (event: { data: unknown }) => {
         if (this.socket !== ws) return;
+        this.clearHeartbeatTimeout();
         const raw = typeof event.data === 'string' ? event.data : (event.data as Buffer)?.toString?.('utf-8');
         if (!raw) return;
         try {
@@ -500,6 +512,7 @@ export class SyncClient {
 
       ws.onclose = (event?: { code?: number; reason?: string }) => {
         if (this.socket !== ws) return;
+        this.stopHeartbeat();
         this.socket = null;
         this.hasJoinedRoom = false;
         this.peers.clear();
@@ -571,6 +584,7 @@ export class SyncClient {
   }
 
   private sendJoin(): void {
+    const fallbackToken = this.config.getToken && this.hasAttemptedInitialToken ? undefined : this.config.token;
     const msg: SyncMessage = {
       type: 'join',
       docId: this.config.docId,
@@ -579,9 +593,64 @@ export class SyncClient {
       color: this.config.color,
       userId: this.config.userId,
       sessionId: this.config.sessionId,
-      token: this.currentToken || this.config.token,
+      token: this.currentToken || fallbackToken,
     };
     this.sendRaw(msg);
+  }
+
+  private clearHeartbeatTimeout(): void {
+    if (this.heartbeatTimeout) {
+      clearTimeout(this.heartbeatTimeout);
+      this.heartbeatTimeout = null;
+    }
+  }
+
+  private stopHeartbeat(): void {
+    this.clearHeartbeatTimeout();
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = null;
+    }
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    const intervalMs = this.config.heartbeatIntervalMs ?? 25000;
+    const timeoutMs = this.config.heartbeatTimeoutMs ?? 10000;
+    if (intervalMs <= 0 || typeof setInterval === 'undefined') return;
+
+    this.heartbeatInterval = setInterval(() => {
+      if (!this.isConnected || !this.socket || this.socket.readyState !== 1) return;
+      const sent = this.sendRaw({ type: 'ping' });
+      if (!sent) return;
+
+      if (timeoutMs > 0 && !this.heartbeatTimeout) {
+        this.heartbeatTimeout = setTimeout(() => {
+          this.heartbeatTimeout = null;
+          if (!this.socket || this.intentionallyClosed) return;
+          console.warn(`[SyncClient] Heartbeat timeout (${this.clientId}:${this.currentConnectionId}), reconnecting`);
+          const stale = this.socket;
+          this.stopHeartbeat();
+          this.socket = null;
+          this.hasJoinedRoom = false;
+          this.peers.clear();
+          try {
+            stale.onopen = null;
+            stale.onmessage = null;
+            stale.onclose = null;
+            stale.onerror = null;
+            stale.close(4000, 'Heartbeat timeout');
+          } catch {}
+          if (this.config.getToken) {
+            this.currentToken = undefined;
+          }
+          this.setStatus('reconnecting');
+          this.scheduleReconnect();
+        }, timeoutMs);
+        (this.heartbeatTimeout as unknown as { unref?: () => void }).unref?.();
+      }
+    }, intervalMs);
+    (this.heartbeatInterval as unknown as { unref?: () => void }).unref?.();
   }
 
   /**
@@ -704,8 +773,10 @@ export class SyncClient {
 
       case 'sync':
         this.hasJoinedRoom = true;
+        this.refreshedOnAuthError = false;
         this.setStatus('connected');
         this.currentReconnectDelay = this.config.reconnectIntervalMs;
+        this.startHeartbeat();
         this.resolveJoined?.();
         this.peers.clear();
         if (msg.peers) {
@@ -720,6 +791,10 @@ export class SyncClient {
           this.config.onSyncComplete?.(msg.history, []);
         }
         this.flushOutgoingQueue();
+        break;
+
+      case 'pong':
+        this.clearHeartbeatTimeout();
         break;
 
       case 'op_ack':
@@ -756,11 +831,34 @@ export class SyncClient {
         break;
 
       case 'error':
+        if (msg.code === 401 && this.config.getToken && !this.refreshedOnAuthError) {
+          console.warn('[SyncClient] authentication rejected (code: 401), refreshing token and reconnecting');
+          this.refreshedOnAuthError = true;
+          this.currentToken = undefined;
+          this.hasJoinedRoom = false;
+          this.stopHeartbeat();
+          if (this.socket) {
+            try {
+              const stale = this.socket;
+              this.socket = null;
+              stale.onopen = null;
+              stale.onmessage = null;
+              stale.onclose = null;
+              stale.onerror = null;
+              stale.close(4401, 'Refreshing token');
+            } catch {}
+          }
+          this.setStatus('reconnecting');
+          this.scheduleReconnect();
+          break;
+        }
+
         this.config.onError?.({ message: msg.error, code: msg.code });
         if (msg.code === 401) {
           console.warn('[SyncClient] authentication rejected (code: 401)');
           this.intentionallyClosed = true;
           this.hasJoinedRoom = false;
+          this.stopHeartbeat();
           if (this.reconnectTimeout) {
             clearTimeout(this.reconnectTimeout);
             this.reconnectTimeout = null;
@@ -776,6 +874,7 @@ export class SyncClient {
           console.warn('[SyncClient] project authorization rejected (code: 403)');
           this.intentionallyClosed = true;
           this.hasJoinedRoom = false;
+          this.stopHeartbeat();
           if (this.reconnectTimeout) {
             clearTimeout(this.reconnectTimeout);
             this.reconnectTimeout = null;
@@ -795,6 +894,7 @@ export class SyncClient {
   disconnect(): void {
     this.intentionallyClosed = true;
     this.hasJoinedRoom = false;
+    this.stopHeartbeat();
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', this.handleOnline);
       window.removeEventListener('offline', this.handleOffline);

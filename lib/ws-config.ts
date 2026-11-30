@@ -3,8 +3,8 @@
  */
 
 export function getWebSocketUrl(propUrl?: string): string {
-  if (propUrl) return propUrl;
-  if (process.env.NEXT_PUBLIC_WS_URL) return process.env.NEXT_PUBLIC_WS_URL;
+  if (propUrl) return propUrl.trim().replace(/\/+$/, '');
+  if (process.env.NEXT_PUBLIC_WS_URL) return process.env.NEXT_PUBLIC_WS_URL.trim().replace(/\/+$/, '');
 
   const isProduction = process.env.NODE_ENV === 'production';
   if (isProduction && typeof window !== 'undefined') {

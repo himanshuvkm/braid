@@ -4,6 +4,7 @@ import { RGA } from '../crdt-engine/src/rga';
 import type { Op } from '../crdt-engine/src/op';
 import { SyncServer } from '../sync-server/server';
 import { SyncClient, CausalBuffer, type WebSocketConstructor } from '../lib/sync-client';
+import { getDatabase, setDatabase } from '../lib/db';
 
 describe('CausalBuffer: Out-of-order Remote Op Handling', () => {
   it('buffers dependent insert when parent has not yet arrived, and resolves upon arrival', () => {
@@ -206,6 +207,7 @@ describe('SyncServer and SyncClient Integration over WebSockets', () => {
   beforeAll(
     () =>
       new Promise<void>((resolve) => {
+        setDatabase(getDatabase(':memory:'));
         server = new SyncServer();
         // Bind to port 0 for an available dynamic OS port
         wss = new WebSocketServer({ port: 0 }, () => {
@@ -221,13 +223,15 @@ describe('SyncServer and SyncClient Integration over WebSockets', () => {
   );
 
   afterAll(
-    () =>
-      new Promise<void>((resolve) => {
+    async () => {
+      await server.close();
+      await new Promise<void>((resolve) => {
         for (const client of wss.clients) {
           client.terminate();
         }
         wss.close(() => resolve());
-      })
+      });
+    }
   );
 
   it('two live clients converge when editing concurrently over WebSocket', async () => {

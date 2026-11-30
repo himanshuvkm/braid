@@ -6,7 +6,7 @@ const PORT = parseInt(process.env.PORT || '4444', 10);
 const HOST = '0.0.0.0';
 const isProd = process.env.NODE_ENV === 'production';
 const allowedOrigins = process.env.ALLOWED_ORIGINS
-  ? process.env.ALLOWED_ORIGINS.split(',').map((s) => s.trim().toLowerCase())
+  ? process.env.ALLOWED_ORIGINS.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
   : [];
 
 if (isProd) {

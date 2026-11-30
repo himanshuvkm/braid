@@ -32,6 +32,8 @@ export type SyncMessage =
   | { type: 'peers'; docId: string; peers: PeerInfo[] }
   | { type: 'ack'; docId: string; siteId: string; counter: number }
   | { type: 'stable_counters'; docId: string; stableCounters: Record<string, number> }
+  | { type: 'ping' }
+  | { type: 'pong' }
   | { type: 'error'; docId?: string; error: string; code?: number };
 
 export interface ClientConnection {
@@ -236,6 +238,7 @@ export class SyncServer {
   private siteClocks: Map<string, Map<string, number>> = new Map(); // docId -> (siteId -> highest counter)
   private authorizer: AuthorizerFn;
   private sessionCheckInterval?: NodeJS.Timeout;
+  private heartbeatInterval?: NodeJS.Timeout;
   private snapshotDebounceTimers: Map<string, NodeJS.Timeout> = new Map();
 
   constructor(authorizer?: AuthorizerFn) {
@@ -287,7 +290,10 @@ export class SyncServer {
 
   /** Load persisted content once before exposing a room to clients. */
   private async ensureRoomInitialized(docId: string): Promise<void> {
-    if (this.docHistory.has(docId)) return;
+    if (this.docHistory.has(docId)) {
+      if (!this.rooms.has(docId)) this.rooms.set(docId, new Set());
+      return;
+    }
 
     let initialization = this.roomInitialization.get(docId);
     if (!initialization) {
@@ -327,9 +333,12 @@ export class SyncServer {
     }
 
     try {
-      console.log(
-        `[SyncServer] Message received: connId=${client.id} docId=${msg.docId || client.docId || 'none'} user=${client.authenticatedUserId || 'anonymous'} type=${msg.type}`
-      );
+      if (msg.type !== 'ping') {
+        const msgDocId = 'docId' in msg ? msg.docId : undefined;
+        console.log(
+          `[SyncServer] Message received: connId=${client.id} docId=${msgDocId || client.docId || 'none'} user=${client.authenticatedUserId || 'anonymous'} type=${msg.type}`
+        );
+      }
 
       switch (msg.type) {
         case 'join':
@@ -369,6 +378,10 @@ export class SyncServer {
 
         case 'leave':
           this.handleDisconnect(client);
+          break;
+
+        case 'ping':
+          client.send(JSON.stringify({ type: 'pong' } satisfies SyncMessage));
           break;
 
         default:
@@ -464,7 +477,11 @@ export class SyncServer {
 
     await this.ensureRoomInitialized(docId);
 
-    const room = this.rooms.get(docId)!;
+    let room = this.rooms.get(docId);
+    if (!room) {
+      room = new Set();
+      this.rooms.set(docId, room);
+    }
     room.add(client);
 
     // 2. Send initial sync catch-up with history and existing peers
@@ -652,6 +669,12 @@ export class SyncServer {
 
       if (room.size === 0) {
         this.rooms.delete(docId);
+        const pendingTimer = this.snapshotDebounceTimers.get(docId);
+        if (pendingTimer) {
+          clearTimeout(pendingTimer);
+          this.snapshotDebounceTimers.delete(docId);
+          void this.persistDocumentSnapshot(docId);
+        }
       }
     }
     client.docId = undefined;
@@ -706,8 +729,24 @@ export class SyncServer {
 
     try {
       const rga = new RGA('server-snapshot');
-      for (const op of history) {
-        rga.applyRemote(op);
+      let pending = [...history];
+      let progress = true;
+      while (progress && pending.length > 0) {
+        progress = false;
+        const remaining: Op[] = [];
+        for (const op of pending) {
+          try {
+            rga.applyRemote(op);
+            progress = true;
+          } catch (err) {
+            if (err instanceof Error && err.message.includes('not yet known')) {
+              remaining.push(op);
+            } else {
+              throw err;
+            }
+          }
+        }
+        pending = remaining;
       }
       const text = rga.toString();
       await updateProjectContent(docId, text);
@@ -749,6 +788,11 @@ export class SyncServer {
   async close(): Promise<void> {
     if (this.sessionCheckInterval) {
       clearInterval(this.sessionCheckInterval);
+      this.sessionCheckInterval = undefined;
+    }
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = undefined;
     }
     await this.flushAllSnapshots();
   }
@@ -756,36 +800,49 @@ export class SyncServer {
   /**
    * Bind to a Node.js WebSocketServer instance with HTTP upgrade authentication
    */
-  attachWebSocketServer(wss: WebSocketServer): void {
+  attachWebSocketServer(wss: WebSocketServer, options?: { heartbeatIntervalMs?: number }): void {
     let clientCounter = 0;
+    const heartbeatMs = options?.heartbeatIntervalMs ?? 25000;
+    const socketAlive = new WeakMap<WebSocket, boolean>();
 
-    wss.on('connection', async (ws: WebSocket, req?: IncomingMessage) => {
-      const clientId = `conn-${++clientCounter}-${Date.now().toString(36)}`;
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = undefined;
+    }
 
-      // Extract and validate session cookie from HTTP upgrade handshake
-      let authenticatedUserId: string | undefined;
-      let sessionId: string | undefined;
-      let userName: string | undefined;
-
-      if (req) {
-        const creds = extractAuthCredentials(req.headers.cookie, req.url);
-        const auth = await authenticateCredentials(creds);
-        if (auth) {
-          authenticatedUserId = auth.userId;
-          sessionId = auth.sessionId;
-          userName = auth.userName;
+    if (heartbeatMs > 0 && typeof setInterval !== 'undefined') {
+      this.heartbeatInterval = setInterval(() => {
+        for (const ws of wss.clients) {
+          if (socketAlive.get(ws) === false) {
+            try {
+              ws.terminate();
+            } catch {}
+            continue;
+          }
+          socketAlive.set(ws, false);
+          try {
+            if (ws.readyState === ws.OPEN) {
+              ws.ping();
+            }
+          } catch {}
         }
-      }
+      }, heartbeatMs);
+      this.heartbeatInterval.unref?.();
+    }
 
-      console.log(
-        `[SyncServer] WebSocket connected: connId=${clientId} user=${authenticatedUserId || 'anonymous'}`
-      );
+    wss.on('close', () => {
+      if (this.heartbeatInterval) {
+        clearInterval(this.heartbeatInterval);
+        this.heartbeatInterval = undefined;
+      }
+    });
+
+    wss.on('connection', (ws: WebSocket, req?: IncomingMessage) => {
+      const clientId = `conn-${++clientCounter}-${Date.now().toString(36)}`;
+      socketAlive.set(ws, true);
 
       const client: ClientConnection = {
         id: clientId,
-        authenticatedUserId,
-        sessionId,
-        name: userName,
         send: (data: string) => {
           if (ws.readyState === ws.OPEN) {
             ws.send(data);
@@ -798,18 +855,51 @@ export class SyncServer {
         },
       };
 
-      ws.on('message', async (data: Buffer | string) => {
-        try {
-          const text = typeof data === 'string' ? data : data.toString('utf-8');
-          await this.handleMessage(client, text);
-        } catch (err) {
-          console.error(
-            `[SyncServer] Message handling error: connId=${clientId} error=${err instanceof Error ? err.stack : String(err)}`
-          );
-        }
+      // Resolve upgrade auth asynchronously while buffering/serializing any frames
+      // that arrive immediately after the handshake completes (e.g. fast client `join`).
+      const authReady: Promise<void> = req
+        ? (async () => {
+            try {
+              const creds = extractAuthCredentials(req.headers.cookie, req.url);
+              const auth = await authenticateCredentials(creds);
+              if (auth) {
+                client.authenticatedUserId = auth.userId;
+                client.sessionId = auth.sessionId;
+                client.name = auth.userName;
+              }
+            } catch {}
+            console.log(
+              `[SyncServer] WebSocket connected: connId=${clientId} user=${client.authenticatedUserId || 'anonymous'}`
+            );
+          })()
+        : Promise.resolve().then(() => {
+            console.log(`[SyncServer] WebSocket connected: connId=${clientId} user=anonymous`);
+          });
+
+      let messageQueue: Promise<void> = authReady;
+      let isClosed = false;
+
+      ws.on('pong', () => {
+        socketAlive.set(ws, true);
+      });
+
+      ws.on('message', (data: Buffer | string) => {
+        socketAlive.set(ws, true);
+        const text = typeof data === 'string' ? data : data.toString('utf-8');
+        messageQueue = messageQueue.then(async () => {
+          if (isClosed) return;
+          try {
+            await this.handleMessage(client, text);
+          } catch (err) {
+            console.error(
+              `[SyncServer] Message handling error: connId=${clientId} error=${err instanceof Error ? err.stack : String(err)}`
+            );
+          }
+        });
       });
 
       ws.on('close', (code: number, reason: Buffer) => {
+        isClosed = true;
         const reasonStr = reason && reason.length > 0 ? reason.toString('utf-8') : 'none';
         console.log(
           `[SyncServer] WebSocket closed: connId=${clientId} docId=${client.docId || 'none'} user=${client.authenticatedUserId || 'anonymous'} code=${code} reason=${reasonStr}`
@@ -818,6 +908,7 @@ export class SyncServer {
       });
 
       ws.on('error', (err: Error) => {
+        isClosed = true;
         console.error(
           `[SyncServer] WebSocket error: connId=${clientId} docId=${client.docId || 'none'} user=${client.authenticatedUserId || 'anonymous'} error=${err.stack || err.message}`
         );

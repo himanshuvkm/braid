@@ -251,4 +251,77 @@ describe('Editor Typing WebSocket Connection Stability & Regression Tests', () =
 
     client.disconnect();
   });
+
+  it('re-joining a room after all clients disconnected preserves history and completes sync', async () => {
+    const token = createWebSocketToken({
+      userId: editor.id,
+      sessionId: editorSession.id,
+    });
+
+    const rga1 = new RGA('site-bob-1');
+    const client1 = new SyncClient({
+      serverUrl,
+      docId: project.id,
+      siteId: rga1.siteId,
+      name: 'Bob',
+      token,
+      WebSocketClass: NodeWebSocket,
+      autoConnect: true,
+    });
+
+    await client1.whenJoined();
+    const op = rga1.localInsert(null, 'Z');
+    client1.sendOperation(op);
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Fully disconnect the sole client so room.size drops to 0 on the server
+    client1.disconnect();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(syncServer.getClientCount()).toBe(0);
+    expect(syncServer.getRoomCount()).toBe(0);
+
+    // A new client joins the exact same room while docHistory is cached in memory
+    const rga2 = new RGA('site-bob-2');
+    let receivedHistoryLength = 0;
+    const client2 = new SyncClient({
+      serverUrl,
+      docId: project.id,
+      siteId: rga2.siteId,
+      name: 'Bob 2',
+      token,
+      WebSocketClass: NodeWebSocket,
+      autoConnect: true,
+      onSyncComplete: (history) => {
+        receivedHistoryLength = history.length;
+        client2.applyHistory(rga2, history);
+      },
+    });
+
+    await client2.whenJoined();
+    expect(client2.isConnected).toBe(true);
+    expect(receivedHistoryLength).toBeGreaterThan(0);
+    expect(rga2.getText()).toContain('Z');
+
+    client2.disconnect();
+  });
+
+  it('SyncServer replies to ping messages with pong', async () => {
+    const ws = new NodeWebSocket(serverUrl);
+    await new Promise<void>((resolve, reject) => {
+      ws.on('open', () => resolve());
+      ws.on('error', reject);
+    });
+
+    const pongPromise = new Promise<{ type: string }>((resolve) => {
+      ws.on('message', (data) => {
+        const parsed = JSON.parse(data.toString('utf-8'));
+        if (parsed.type === 'pong') resolve(parsed);
+      });
+    });
+
+    ws.send(JSON.stringify({ type: 'ping' }));
+    const pong = await pongPromise;
+    expect(pong.type).toBe('pong');
+    ws.close();
+  });
 });

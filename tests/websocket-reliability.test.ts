@@ -253,5 +253,94 @@ describe('WebSocket Reliability, Diagnostics, & URL Resolution', () => {
       client.disconnect();
       logSpy.mockRestore();
     });
+
+    it('refreshes token via getToken on 401 and avoids falling back to expired initial token on reconnect', async () => {
+      const sockets: MockWebSocket[] = [];
+      let getTokenCalls = 0;
+
+      const client = new SyncClient({
+        serverUrl: 'ws://localhost:4444',
+        docId: 'proj-token-refresh',
+        siteId: 'site-refresh',
+        token: 'expired-ssr-token',
+        getToken: async () => {
+          getTokenCalls++;
+          return getTokenCalls === 1 ? 'fresh-token-1' : null;
+        },
+        reconnectIntervalMs: 10,
+        autoConnect: false,
+        WebSocketClass: class extends MockWebSocket {
+          constructor(url: string) {
+            super(url);
+            sockets.push(this);
+          }
+        },
+      });
+
+      await client.connect();
+      expect(sockets[0].url).toContain('token=expired-ssr-token');
+      sockets[0].simulateOpen();
+
+      // Server rejects expired SSR token with 401 -> client should refresh via getToken
+      sockets[0].simulateMessage({
+        type: 'error',
+        docId: 'proj-token-refresh',
+        error: 'Token expired',
+        code: 401,
+      });
+
+      expect(client.connectionStatus).toBe('reconnecting');
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(getTokenCalls).toBe(1);
+      expect(sockets.length).toBe(2);
+      expect(sockets[1].url).toContain('token=fresh-token-1');
+
+      sockets[1].simulateOpen();
+      sockets[1].simulateMessage({ type: 'sync', docId: 'proj-token-refresh', history: [], peers: [] });
+      expect(client.isConnected).toBe(true);
+
+      // Force a normal disconnect when getToken subsequently returns null:
+      // must NOT fall back to expired-ssr-token
+      sockets[1].close(1006, 'Network drop');
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(getTokenCalls).toBe(2);
+      expect(sockets.length).toBe(3);
+      expect(sockets[2].url).not.toContain('expired-ssr-token');
+
+      client.disconnect();
+    });
+
+    it('reconnects automatically if heartbeat ping times out without pong', async () => {
+      const sockets: MockWebSocket[] = [];
+
+      const client = new SyncClient({
+        serverUrl: 'ws://localhost:4444',
+        docId: 'proj-heartbeat',
+        siteId: 'site-hb',
+        heartbeatIntervalMs: 25,
+        heartbeatTimeoutMs: 30,
+        reconnectIntervalMs: 10,
+        autoConnect: false,
+        WebSocketClass: class extends MockWebSocket {
+          constructor(url: string) {
+            super(url);
+            sockets.push(this);
+          }
+        },
+      });
+
+      await client.connect();
+      sockets[0].simulateOpen();
+      sockets[0].simulateMessage({ type: 'sync', docId: 'proj-heartbeat', history: [], peers: [] });
+      expect(client.isConnected).toBe(true);
+
+      // Wait past heartbeatIntervalMs + heartbeatTimeoutMs + reconnectIntervalMs without sending pong
+      await new Promise((r) => setTimeout(r, 120));
+
+      expect(sockets.length).toBeGreaterThanOrEqual(2);
+      client.disconnect();
+    });
   });
 });

@@ -120,6 +120,37 @@ function diffText(previous: string, next: string) {
   return { nextChars, prefix, previousEnd, nextEnd };
 }
 
+function applyDeltaToRga(
+  rga: RGA,
+  prefix: number,
+  deleteCount: number,
+  insertChars: readonly string[],
+  onOp?: (op: Op) => void
+): void {
+  const deleteTargets = rga.getNodes().filter((node) => !node.deleted).slice(prefix, prefix + deleteCount);
+  for (const node of deleteTargets) {
+    const op = rga.localDelete(node.id);
+    onOp?.(op);
+  }
+
+  let afterId = prefix === 0 ? null : rga.idAtVisibleOffset(prefix);
+  for (const char of insertChars) {
+    const op = rga.localInsert(afterId, char);
+    afterId = op.id;
+    onOp?.(op);
+  }
+}
+
+function applyTextDiffToRga(
+  rga: RGA,
+  oldText: string,
+  newText: string,
+  onOp?: (op: Op) => void
+): void {
+  const { nextChars, prefix, previousEnd, nextEnd } = diffText(oldText, newText);
+  applyDeltaToRga(rga, prefix, previousEnd - prefix, nextChars.slice(prefix, nextEnd), onOp);
+}
+
 function codePointOffsetToUtf16(text: string, offset: number): number {
   return Array.from(text).slice(0, offset).join('').length;
 }
@@ -367,6 +398,9 @@ export const Editor: React.FC<EditorProps> = ({
   const updateMetricsRef = useRef(updateMetrics);
   const getTokenRef = useRef(getToken);
   const rgaRef = useRef(rga);
+  const hasInitialSyncRef = useRef(false);
+  const hasPreSyncEditRef = useRef(false);
+  const initialRgaContentRef = useRef(initialRgaContent);
   const activeUserNameRef = useRef(activeUserName);
   const userColorRef = useRef(userColor);
   const pendingSelectionRef = useRef<{ start: number; end: number; direction: 'forward' | 'backward' | 'none'; focus?: boolean } | null>(null);
@@ -379,6 +413,7 @@ export const Editor: React.FC<EditorProps> = ({
     onOperationRef.current = onOperation;
     updateMetricsRef.current = updateMetrics;
     getTokenRef.current = getToken;
+    initialRgaContentRef.current = initialRgaContent;
     activeUserNameRef.current = activeUserName;
     userColorRef.current = userColor;
   });
@@ -386,6 +421,8 @@ export const Editor: React.FC<EditorProps> = ({
   useLayoutEffect(() => {
     if (rgaRef.current !== rga) {
       rgaRef.current = rga;
+      hasInitialSyncRef.current = false;
+      hasPreSyncEditRef.current = false;
       setText(rga.getText());
     }
   }, [rga]);
@@ -483,7 +520,50 @@ export const Editor: React.FC<EditorProps> = ({
       onSyncComplete: (history: readonly Op[]) => {
         const currentRga = rgaRef.current;
         const previousText = currentRga.getText();
-        client.applyHistory(currentRga, history);
+        let hadPreSyncEdit = false;
+
+        if (!hasInitialSyncRef.current) {
+          hasInitialSyncRef.current = true;
+          hadPreSyncEdit = hasPreSyncEditRef.current;
+          hasPreSyncEditRef.current = false;
+
+          if (history.length > 0) {
+            // Replace the synthetic 'init' seed with the authoritative CRDT history from
+            // SyncServer so late joiners never duplicate characters against saved snapshots.
+            currentRga.reset();
+            client.buffer.clear();
+            client.applyHistory(currentRga, history);
+          } else if (hadPreSyncEdit) {
+            currentRga.reset();
+            client.buffer.clear();
+          }
+
+          const baseText = initialRgaContentRef.current;
+          if (hadPreSyncEdit && previousText !== baseText) {
+            const serverText = currentRga.getText();
+            const emitOp = (op: Op) => {
+              client.sendOperation(op);
+              onOperationRef.current?.(op);
+            };
+            if (serverText === baseText) {
+              applyTextDiffToRga(currentRga, serverText, previousText, emitOp);
+            } else {
+              // Merge pre-sync local edit delta onto the converged server text.
+              const { nextChars, prefix, previousEnd, nextEnd } = diffText(baseText, previousText);
+              const clampedPrefix = Math.min(prefix, Array.from(serverText).length);
+              applyDeltaToRga(
+                currentRga,
+                clampedPrefix,
+                previousEnd - prefix,
+                nextChars.slice(prefix, nextEnd),
+                emitOp
+              );
+            }
+          }
+        } else {
+          client.applyHistory(currentRga, history);
+        }
+
         const nextText = currentRga.getText();
         const textarea = textareaRef.current;
         if (textarea && previousText !== nextText) {
@@ -491,7 +571,9 @@ export const Editor: React.FC<EditorProps> = ({
           pendingSelectionRef.current = { ...selection, direction: textarea.selectionDirection };
         }
         updateMetricsRef.current();
-        onContentChangeRef.current?.(nextText);
+        if (nextText !== previousText || hadPreSyncEdit) {
+          onContentChangeRef.current?.(nextText);
+        }
       },
       onPresenceChange: (activePeers: PeerInfo[]) => {
         setPeers(activePeers.filter((p) => p.siteId !== siteId));
@@ -532,26 +614,18 @@ export const Editor: React.FC<EditorProps> = ({
       const currentRga = rgaRef.current;
       const oldText = currentRga.getText();
       if (newText === oldText) return;
-      const { nextChars, prefix, previousEnd, nextEnd } = diffText(oldText, newText);
-      const deleteCount = previousEnd - prefix;
-      const insertChars = nextChars.slice(prefix, nextEnd);
 
-      // Snapshot the visible targets once so large deletions do not rescan the RGA per character.
-      const deleteTargets = currentRga.getNodes().filter((node) => !node.deleted).slice(prefix, prefix + deleteCount);
-      for (const node of deleteTargets) {
-        const op = currentRga.localDelete(node.id);
-        syncClientRef.current?.sendOperation(op);
-        onOperationRef.current?.(op);
+      const canEmitLive = hasInitialSyncRef.current;
+      if (!canEmitLive) {
+        hasPreSyncEditRef.current = true;
       }
 
-      // Chain consecutive inserts to avoid repeatedly scanning the RGA.
-      let afterId = prefix === 0 ? null : currentRga.idAtVisibleOffset(prefix);
-      for (const char of insertChars) {
-        const op = currentRga.localInsert(afterId, char);
-        afterId = op.id;
-        syncClientRef.current?.sendOperation(op);
-        onOperationRef.current?.(op);
-      }
+      applyTextDiffToRga(currentRga, oldText, newText, (op) => {
+        if (canEmitLive) {
+          syncClientRef.current?.sendOperation(op);
+          onOperationRef.current?.(op);
+        }
+      });
 
       updateMetricsRef.current();
       onContentChangeRef.current?.(newText);

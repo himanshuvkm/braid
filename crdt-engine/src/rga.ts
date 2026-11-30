@@ -184,6 +184,12 @@ export class RGA {
     return last;
   }
 
+  /** Clear all nodes while preserving the Lamport clock so future ops stay monotonic. */
+  reset(): void {
+    this.seq = [];
+    this.index.clear();
+  }
+
   /**
    * Physically drop tombstoned nodes whose id.counter <= minStableCounter.
    * Caller (tombstone.ts) is responsible for proving that counter is

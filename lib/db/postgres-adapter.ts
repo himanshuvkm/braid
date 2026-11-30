@@ -16,6 +16,7 @@ export class PostgresAdapter implements DatabaseAdapter {
   readonly type = 'postgres' as const;
   private pool: Pool;
   private isInitialized = false;
+  private initPromise: Promise<void> | null = null;
 
   constructor(connectionStringOrConfig?: string | PoolConfig) {
     const baseConfig: Partial<PoolConfig> = {
@@ -58,8 +59,17 @@ export class PostgresAdapter implements DatabaseAdapter {
 
   async init(): Promise<void> {
     if (this.isInitialized) return;
-    await runMigrations(this);
-    this.isInitialized = true;
+    if (!this.initPromise) {
+      this.initPromise = runMigrations(this)
+        .then(() => {
+          this.isInitialized = true;
+        })
+        .catch((err) => {
+          this.initPromise = null;
+          throw err;
+        });
+    }
+    await this.initPromise;
   }
 
   async isHealthy(): Promise<boolean> {
@@ -296,7 +306,16 @@ export class PostgresAdapter implements DatabaseAdapter {
     const existing = await this.getProject(id);
     if (!existing) {
       const userRes = await this.pool.query('SELECT id FROM users LIMIT 1');
-      const ownerId = userRes.rows[0]?.id || 'user-himanshu';
+      let ownerId: string | undefined = userRes.rows[0]?.id ? String(userRes.rows[0].id) : undefined;
+      if (!ownerId) {
+        ownerId = 'guest-collaborator';
+        await this.pool.query(
+          `INSERT INTO users (id, name, email, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (id) DO NOTHING`,
+          [ownerId, 'Collaborator', 'collaborator@braid.app', now, now]
+        );
+      }
       await this.pool.query(
         'INSERT INTO projects (id, owner_id, name, content, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO UPDATE SET content = EXCLUDED.content, updated_at = EXCLUDED.updated_at',
         [id, ownerId, id, content, now, now]
